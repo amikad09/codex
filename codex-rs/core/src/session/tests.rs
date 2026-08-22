@@ -2797,6 +2797,43 @@ async fn recompute_token_usage_updates_model_context_window() {
 }
 
 #[tokio::test]
+async fn auto_compact_token_limit_uses_effective_window_only_for_default() {
+    let (_session, mut turn_context) = make_session_and_context().await;
+
+    {
+        let model_info = Arc::make_mut(&mut turn_context.model_info);
+        model_info.context_window = Some(272_000);
+        model_info.effective_context_window_percent = 95;
+        model_info.auto_compact_token_limit = None;
+    }
+
+    let stock_limit = turn_context.auto_compact_token_limit();
+    let _ = Arc::make_mut(&mut turn_context.config)
+        .features
+        .enable(Feature::EffectiveAutoCompactWindow);
+    let effective_limit = turn_context.auto_compact_token_limit();
+
+    Arc::make_mut(&mut turn_context.config).model_auto_compact_token_limit_scope =
+        AutoCompactTokenLimitScope::BodyAfterPrefix;
+    let body_after_prefix_limit = turn_context.auto_compact_token_limit();
+
+    Arc::make_mut(&mut turn_context.config).model_auto_compact_token_limit_scope =
+        AutoCompactTokenLimitScope::Total;
+    Arc::make_mut(&mut turn_context.model_info).auto_compact_token_limit = Some(240_000);
+    let explicit_limit = turn_context.auto_compact_token_limit();
+
+    assert_eq!(
+        (
+            stock_limit,
+            effective_limit,
+            body_after_prefix_limit,
+            explicit_limit
+        ),
+        (Some(244_800), Some(232_560), Some(244_800), Some(240_000))
+    );
+}
+
+#[tokio::test]
 async fn record_token_usage_info_notifies_extension_contributors() {
     struct SessionTokenUsageMarker;
     struct ThreadTokenUsageMarker;

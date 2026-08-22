@@ -346,6 +346,25 @@ impl TurnContext {
             })
     }
 
+    pub(crate) fn auto_compact_token_limit(&self) -> Option<i64> {
+        if self
+            .config
+            .features
+            .enabled(Feature::EffectiveAutoCompactWindow)
+            && matches!(
+                self.config.model_auto_compact_token_limit_scope,
+                AutoCompactTokenLimitScope::Total
+            )
+            && self.model_info.auto_compact_token_limit.is_none()
+        {
+            return self
+                .model_context_window()
+                .map(|context_window| context_window.saturating_mul(9) / 10);
+        }
+
+        self.model_info.auto_compact_token_limit()
+    }
+
     pub(crate) fn apps_enabled(&self) -> bool {
         let uses_codex_backend = self
             .auth_manager

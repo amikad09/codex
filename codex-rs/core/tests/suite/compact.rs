@@ -4183,6 +4183,125 @@ async fn auto_compact_clamps_config_limit_to_context_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn effective_auto_compact_window_compacts_before_raw_default() {
+    skip_if_no_network!();
+
+    let server = start_mock_server().await;
+
+    let first_turn = sse(vec![
+        ev_assistant_message("m1", FIRST_REPLY),
+        ev_completed_with_usage("r1", /*input_tokens*/ 860, /*output_tokens*/ 0),
+    ]);
+    let auto_compact_turn = sse(vec![
+        ev_assistant_message("m2", AUTO_SUMMARY_TEXT),
+        ev_completed_with_usage("r2", /*input_tokens*/ 10, /*output_tokens*/ 0),
+    ]);
+    let follow_up_turn = sse(vec![
+        ev_assistant_message("m3", FINAL_REPLY),
+        ev_completed_with_usage("r3", /*input_tokens*/ 10, /*output_tokens*/ 0),
+    ]);
+
+    let first_turn_mock = mount_sse_once(&server, first_turn).await;
+    let auto_compact_mock = mount_sse_once(&server, auto_compact_turn).await;
+    let follow_up_mock = mount_sse_once(&server, follow_up_turn).await;
+
+    let model_provider = non_openai_model_provider(&server);
+    let codex = test_codex()
+        .with_model_info_override("gpt-5.4", |model_info| {
+            model_info.context_window = Some(1_000);
+            model_info.effective_context_window_percent = 95;
+            model_info.auto_compact_token_limit = None;
+        })
+        .with_config(move |config| {
+            config.model_provider = model_provider;
+            set_test_compact_prompt(config);
+            let _ = config.features.enable(Feature::EffectiveAutoCompactWindow);
+        })
+        .build(&server)
+        .await
+        .unwrap();
+
+    codex.submit_turn("FIRST_TURN").await.unwrap();
+    codex.submit_turn("FOLLOW_UP_TURN").await.unwrap();
+
+    assert!(
+        first_turn_mock.single_request().input().iter().any(|item| {
+            item.get("type").and_then(|value| value.as_str()) == Some("message")
+                && item
+                    .get("content")
+                    .and_then(|content| content.as_array())
+                    .and_then(|entries| entries.first())
+                    .and_then(|entry| entry.get("text"))
+                    .and_then(|value| value.as_str())
+                    == Some("FIRST_TURN")
+        }),
+        "first request should contain the initial user input"
+    );
+    assert!(
+        body_contains_text(
+            &auto_compact_mock.single_request().body_json().to_string(),
+            SUMMARIZATION_PROMPT
+        ),
+        "the 860-token context should cross the 855-token effective default but not the 900-token raw default"
+    );
+    assert!(
+        follow_up_mock
+            .single_request()
+            .body_json()
+            .to_string()
+            .contains("FOLLOW_UP_TURN"),
+        "the user follow-up should be sampled after compaction"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn effective_auto_compact_window_disabled_preserves_raw_default() {
+    skip_if_no_network!();
+
+    let server = start_mock_server().await;
+
+    let first_turn = sse(vec![
+        ev_assistant_message("m1", FIRST_REPLY),
+        ev_completed_with_usage("r1", /*input_tokens*/ 860, /*output_tokens*/ 0),
+    ]);
+    let follow_up_turn = sse(vec![
+        ev_assistant_message("m2", FINAL_REPLY),
+        ev_completed_with_usage("r2", /*input_tokens*/ 10, /*output_tokens*/ 0),
+    ]);
+
+    let first_turn_mock = mount_sse_once(&server, first_turn).await;
+    let follow_up_mock = mount_sse_once(&server, follow_up_turn).await;
+
+    let model_provider = non_openai_model_provider(&server);
+    let codex = test_codex()
+        .with_model_info_override("gpt-5.4", |model_info| {
+            model_info.context_window = Some(1_000);
+            model_info.effective_context_window_percent = 95;
+            model_info.auto_compact_token_limit = None;
+        })
+        .with_config(move |config| {
+            config.model_provider = model_provider;
+            set_test_compact_prompt(config);
+        })
+        .build(&server)
+        .await
+        .unwrap();
+
+    codex.submit_turn("FIRST_TURN").await.unwrap();
+    codex.submit_turn("FOLLOW_UP_TURN").await.unwrap();
+
+    for request in [
+        first_turn_mock.single_request(),
+        follow_up_mock.single_request(),
+    ] {
+        assert!(
+            !body_contains_text(&request.body_json().to_string(), SUMMARIZATION_PROMPT),
+            "flag-off behavior should not add a compaction request"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_compact_body_after_prefix_ignores_starting_window_prefix() {
     skip_if_no_network!();
 
